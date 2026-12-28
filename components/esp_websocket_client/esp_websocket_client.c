@@ -127,6 +127,7 @@ struct esp_websocket_client {
     int                         wait_timeout_ms;
     bool                        run;
     bool                        wait_for_pong_resp;
+    bool                        abort_requested;  // set by a failed send, acted upon by the client task (DEV-5071)
     bool                        selected_for_destroying;
     EventGroupHandle_t          status_bits;
     SemaphoreHandle_t           lock;
@@ -613,6 +614,9 @@ static int esp_websocket_client_send_with_exact_opcode(esp_websocket_client_hand
         return -1;
     }
 
+    // the client task may have aborted, or be about to, while we waited for the lock (DEV-5071)
+    if (!esp_websocket_client_is_connected(client) || client->abort_requested) goto unlock_and_return;
+
     if (esp_websocket_new_buf(client, true) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to setup tx buffer");
         goto unlock_and_return;
@@ -640,7 +644,9 @@ static int esp_websocket_client_send_with_exact_opcode(esp_websocket_client_hand
             } else {
                 esp_websocket_client_error(client, "esp_transport_write() returned %d, errno=%d", ret, errno);
             }
-            esp_websocket_client_abort_connection(client, WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT);
+            // Only the client task may close the transport: it reads without the lock, and closing frees the TLS context
+            // under that read (DEV-5071). It aborts at its next loop iteration, within the 1 s read poll.
+            client->abort_requested = true;
             goto unlock_and_return;
         }
         opcode = 0;
@@ -967,8 +973,10 @@ static esp_err_t esp_websocket_client_recv(esp_websocket_client_handle_t client)
     if (client->last_opcode == WS_TRANSPORT_OPCODES_PING) {
         const char *data = (client->payload_len == 0) ? NULL : client->rx_buffer;
         ESP_LOGD(TAG, "Sending PONG with payload len=%d", client->payload_len);
+        xSemaphoreTakeRecursive(client->lock, portMAX_DELAY);  // senders on other tasks write under the lock (DEV-5071)
         esp_transport_ws_send_raw(client->transport, WS_TRANSPORT_OPCODES_PONG | WS_TRANSPORT_OPCODES_FIN, data, client->payload_len,
                                   client->config->network_timeout_ms);
+        xSemaphoreGiveRecursive(client->lock);
     } else if (client->last_opcode == WS_TRANSPORT_OPCODES_PONG) {
         client->wait_for_pong_resp = false;
     } else if (client->last_opcode == WS_TRANSPORT_OPCODES_CLOSE) {
@@ -1041,10 +1049,15 @@ static void esp_websocket_client_task(void *pv)
 
             client->state = WEBSOCKET_STATE_CONNECTED;
             client->wait_for_pong_resp = false;
+            client->abort_requested = false;  // a send that failed before this connection must not abort it
             client->error_handle.error_type = WEBSOCKET_ERROR_TYPE_NONE;
             esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_CONNECTED, NULL, 0);
             break;
         case WEBSOCKET_STATE_CONNECTED:
+            if (client->abort_requested) {
+                esp_websocket_client_abort_connection(client, WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT);
+                break;
+            }
             if ((CLOSE_FRAME_SENT_BIT & xEventGroupGetBits(client->status_bits)) == 0) { // only send and check for PING
                 // if closing hasn't been initiated
                 if (_tick_get_ms() - client->ping_tick_ms > client->config->ping_interval_sec * 1000) {
@@ -1143,9 +1156,11 @@ static void esp_websocket_client_task(void *pv)
     }
 
     esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_FINISH, NULL, 0);
-    esp_transport_close(client->transport);
-    xEventGroupSetBits(client->status_bits, STOPPED_BIT);
+    xSemaphoreTakeRecursive(client->lock, lock_timeout);  // a sender on another task may be writing (DEV-5071)
     client->state = WEBSOCKET_STATE_UNKNOW;
+    esp_transport_close(client->transport);
+    xSemaphoreGiveRecursive(client->lock);
+    xEventGroupSetBits(client->status_bits, STOPPED_BIT);
     if (client->selected_for_destroying == true) {
         destroy_and_free_resources(client);
     }
