@@ -620,7 +620,9 @@ static int esp_websocket_client_send_with_exact_opcode(esp_websocket_client_hand
     }
 
     // the client task may have aborted, or be about to, while we waited for the lock (DEV-5071)
-    if (!esp_websocket_client_is_connected(client) || client->abort_requested) goto unlock_and_return;
+    if (!esp_websocket_client_is_connected(client) || client->abort_requested) {
+        goto unlock_and_return;
+    }
 
     if (esp_websocket_new_buf(client, true) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to setup tx buffer");
@@ -797,9 +799,9 @@ esp_err_t esp_websocket_client_destroy(esp_websocket_client_handle_t client)
     }
 
     if (client->status_bits && (STOPPED_BIT & xEventGroupGetBits(client->status_bits)) == 0) {
-    ESP_LOGI(TAG, "Client task still running - stopping it");
+        ESP_LOGI(TAG, "Client task still running - stopping it");
         stop_wait_task(client);
-    ESP_LOGI(TAG, "Client task stopped");
+        ESP_LOGI(TAG, "Client task stopped");
     }
 
     destroy_and_free_resources(client);
@@ -1140,8 +1142,8 @@ static void esp_websocket_client_task(void *pv)
             vTaskDelay(client->wait_timeout_ms / 2 / portTICK_PERIOD_MS);
 
             if (client == NULL) {
-              ESP_LOGE(TAG, "There is no valid client");
-              vTaskDelete(NULL);
+                ESP_LOGE(TAG, "There is no valid client");
+                vTaskDelete(NULL);
             }
         } else if (WEBSOCKET_STATE_CLOSING == client->state &&
                    (CLOSE_FRAME_SENT_BIT & xEventGroupGetBits(client->status_bits))) {
