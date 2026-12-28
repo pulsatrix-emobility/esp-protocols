@@ -1,0 +1,5 @@
+build/
+*.pem
+*.log
+sdkconfig
+sdkconfig.old
