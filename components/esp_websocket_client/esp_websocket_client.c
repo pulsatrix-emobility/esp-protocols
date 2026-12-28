@@ -249,6 +249,8 @@ static esp_err_t esp_websocket_client_error(esp_websocket_client_handle_t client
 static esp_err_t esp_websocket_client_error(esp_websocket_client_handle_t client, const char *format, ...)
 {
     va_list myargs;
+    // errormsg_buffer is shared: senders call this with the lock held, the client task without it (DEV-5071)
+    xSemaphoreTakeRecursive(client->lock, portMAX_DELAY);
     va_start(myargs, format);
 
     size_t needed_size = vsnprintf(NULL, 0, format, myargs);
@@ -262,6 +264,8 @@ static esp_err_t esp_websocket_client_error(esp_websocket_client_handle_t client
         if (client->errormsg_buffer == NULL) {
             client->errormsg_size = 0;
             ESP_LOGE(TAG, "Failed to allocate...");
+            va_end(myargs);
+            xSemaphoreGiveRecursive(client->lock);
             return ESP_ERR_NO_MEM;
         }
         client->errormsg_size = needed_size;
@@ -274,6 +278,7 @@ static esp_err_t esp_websocket_client_error(esp_websocket_client_handle_t client
     ESP_LOGE(TAG, "%s", client->errormsg_buffer);
 
     esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_ERROR, client->errormsg_buffer, needed_size);
+    xSemaphoreGiveRecursive(client->lock);
     return ESP_OK;
 }
 
